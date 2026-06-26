@@ -1,127 +1,137 @@
 import json
-import os
 import re
-from datetime import datetime
+from io import BytesIO
+from datetime import datetime, timezone
 
 import streamlit as st
 from docx import Document
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload
+from googleapiclient.http import MediaIoBaseUpload
 
 
-SCOPES = ["https://www.googleapis.com/auth/drive"]
+GOOGLE_DRIVE_SCOPE = ["https://www.googleapis.com/auth/drive"]
 
 
-def normalize_name(value):
-    return " ".join(value.strip().split()).title()
+def format_student_name(first_name, last_name):
+    clean_first_name = " ".join(first_name.strip().split()).title()
+    clean_last_name = " ".join(last_name.strip().split()).title()
+    return f"{clean_first_name} {clean_last_name}"
 
 
-def clean_filename(value):
-    value = " ".join(value.strip().split())
-    value = re.sub(r'[\\/*?:"<>|]', "", value)
-    return value.replace(" ", "_")
+def format_person_name(person_name):
+    return " ".join(person_name.strip().split()).title()
 
 
-def get_drive_service():
-    service_account_json = json.loads(st.secrets["GOOGLE_SERVICE_ACCOUNT_JSON"])
+def format_file_name(file_name_text):
+    clean_text = " ".join(file_name_text.strip().split())
+    clean_text = re.sub(r'[\\/*?:"<>|]', "", clean_text)
+    return clean_text.replace(" ", "_")
 
-    credentials = service_account.Credentials.from_service_account_info(
-        service_account_json,
-        scopes=SCOPES
+
+def connect_to_google_drive():
+    service_account_details = json.loads(st.secrets["GOOGLE_SERVICE_ACCOUNT_JSON"])
+
+    google_credentials = service_account.Credentials.from_service_account_info(
+        service_account_details,
+        scopes=GOOGLE_DRIVE_SCOPE
     )
 
-    return build("drive", "v3", credentials=credentials)
+    return build("drive", "v3", credentials=google_credentials)
 
 
-def find_student_folder(drive_service, student_name, parent_folder_id):
-    query = (
+def find_student_folder(google_drive_service, student_name, parent_folder_id):
+    folder_search_query = (
         "mimeType = 'application/vnd.google-apps.folder' "
         "and trashed = false "
         f"and '{parent_folder_id}' in parents"
     )
 
-    result = drive_service.files().list(
-        q=query,
+    search_result = google_drive_service.files().list(
+        q=folder_search_query,
         fields="files(id, name)",
         supportsAllDrives=True,
         includeItemsFromAllDrives=True
     ).execute()
 
-    target_name = student_name.lower()
+    student_name_to_find = student_name.lower()
 
-    for folder in result.get("files", []):
-        folder_name = " ".join(folder["name"].strip().split()).lower()
-        if folder_name == target_name:
-            return folder["id"]
+    for student_folder in search_result.get("files", []):
+        folder_name_in_drive = " ".join(student_folder["name"].strip().split()).lower()
+
+        if folder_name_in_drive == student_name_to_find:
+            return student_folder["id"]
 
     raise Exception(f"Student folder not found: {student_name}")
 
 
-def create_feedback_docx(data, student_name):
-    os.makedirs("output", exist_ok=True)
-
-    file_name = (
-        f"{clean_filename(student_name)}_"
-        f"{clean_filename(data['target_role'])}_"
+def create_feedback_document(feedback_details, student_name):
+    word_file_name = (
+        f"{format_file_name(student_name)}_"
+        f"{format_file_name(feedback_details['mock_type'])}_"
+        f"{format_file_name(feedback_details['target_role'])}_"
         f"Mock_Feedback_"
-        f"{clean_filename(data['interview_date'])}_"
-        f"{clean_filename(data['sme_name'])}.docx"
+        f"{format_file_name(feedback_details['interview_date'])}_"
+        f"{format_file_name(feedback_details['sme_name'])}.docx"
     )
 
-    file_path = os.path.join("output", file_name)
+    word_document = Document()
 
-    doc = Document()
-    doc.add_heading("DEA Mock Interview Feedback Form", level=1)
+    word_document.add_heading("DEA Mock Interview Feedback Form", level=1)
 
-    doc.add_heading("Interview Details", level=2)
-    doc.add_paragraph(f"Student Name: {student_name}")
-    doc.add_paragraph(f"SME Name: {data['sme_name']}")
-    doc.add_paragraph(f"Interview Date: {data['interview_date']}")
-    doc.add_paragraph(f"Target Role: {data['target_role']}")
+    word_document.add_heading("Interview Details", level=2)
+    word_document.add_paragraph(f"Student Name: {student_name}")
+    word_document.add_paragraph(f"SME Name: {feedback_details['sme_name']}")
+    word_document.add_paragraph(f"Interview Date: {feedback_details['interview_date']}")
+    word_document.add_paragraph(f"Target Role: {feedback_details['target_role']}")
+    word_document.add_paragraph(f"Mock Type: {feedback_details['mock_type']}")
 
-    doc.add_heading("Student Performance Evaluation", level=2)
-    doc.add_paragraph(f"Strongest Areas:\n{data['strongest_areas']}")
-    doc.add_paragraph(f"Technical Areas Need Improvement:\n{data['technical_improvements']}")
-    doc.add_paragraph(f"Technical Competency Rating: {data['technical_rating']}")
-    doc.add_paragraph(f"Communication and Confidence Rating: {data['communication_rating']}")
-    doc.add_paragraph(f"Problem-Solving Rating: {data['problem_solving_rating']}")
+    word_document.add_heading("Student Performance Evaluation", level=2)
+    word_document.add_paragraph(f"Strongest Areas:\n{feedback_details['strongest_areas']}")
+    word_document.add_paragraph(f"Technical Areas Need Improvement:\n{feedback_details['technical_improvements']}")
+    word_document.add_paragraph(f"Technical Competency Rating: {feedback_details['technical_rating']}")
+    word_document.add_paragraph(f"Communication and Confidence Rating: {feedback_details['communication_rating']}")
+    word_document.add_paragraph(f"Problem-Solving Rating: {feedback_details['problem_solving_rating']}")
 
-    doc.add_heading("Interview Readiness", level=2)
-    doc.add_paragraph(f"Current Readiness Level: {data['readiness_level']}")
-    doc.add_paragraph(f"Recommend Applying for Jobs: {data['recommend_jobs']}")
+    word_document.add_heading("Interview Readiness", level=2)
+    word_document.add_paragraph(f"Current Readiness Level: {feedback_details['readiness_level']}")
+    word_document.add_paragraph(f"Recommend Applying for Jobs: {feedback_details['recommend_jobs']}")
 
-    doc.add_heading("Performance Summary and Next Steps", level=2)
-    doc.add_paragraph(data["summary_next_steps"])
+    word_document.add_heading("Performance Summary and Next Steps", level=2)
+    word_document.add_paragraph(feedback_details["summary_next_steps"])
 
-    doc.add_paragraph("")
-    doc.add_paragraph(f"Created At: {datetime.utcnow().isoformat()} UTC")
+    word_document.add_paragraph("")
+    word_document.add_paragraph(
+        f"Created At: {datetime.now(timezone.utc).isoformat()}"
+    )
 
-    doc.save(file_path)
+    word_file = BytesIO()
+    word_document.save(word_file)
+    word_file.seek(0)
 
-    return file_path, file_name
+    return word_file, word_file_name
 
 
-def upload_file_to_drive(drive_service, file_path, file_name, folder_id):
-    metadata = {
-        "name": file_name,
-        "parents": [folder_id]
+def upload_document_to_drive(google_drive_service, word_file, word_file_name, student_folder_id):
+    file_details = {
+        "name": word_file_name,
+        "parents": [student_folder_id]
     }
 
-    media = MediaFileUpload(
-        file_path,
+    word_file_upload = MediaIoBaseUpload(
+        word_file,
         mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         resumable=False
     )
 
-    uploaded_file = drive_service.files().create(
-        body=metadata,
-        media_body=media,
+    uploaded_document = google_drive_service.files().create(
+        body=file_details,
+        media_body=word_file_upload,
         fields="id, name, webViewLink",
         supportsAllDrives=True
     ).execute()
 
-    return uploaded_file
+    return uploaded_document
 
 
 st.set_page_config(page_title="DEA Mock Interview Feedback", layout="centered")
@@ -131,20 +141,24 @@ st.title("DEA Mock Interview Feedback Form")
 with st.form("feedback_form"):
     st.subheader("Interview Details")
 
-    col1, col2 = st.columns(2)
-
-    with col1:
-        student_first_name = st.text_input("Student First Name")
-
-    with col2:
-        student_last_name = st.text_input("Student Last Name")
-
+    student_first_name = st.text_input("Student First Name")
+    student_last_name = st.text_input("Student Last Name")
     sme_name = st.text_input("SME Name")
     interview_date = st.date_input("Interview Date")
+
     target_role = st.selectbox(
         "Target Role",
         ["Data Engineer", "Data Analyst", "Analytics Engineer"]
     )
+
+    selected_mock_type = st.selectbox(
+        "Which Mock?",
+        ["SQL", "Python", "DE Mock Interview", "Other"]
+    )
+
+    other_mock_subject = ""
+    if selected_mock_type == "Other":
+        other_mock_subject = st.text_input("Please mention the mock subject")
 
     st.subheader("Student Performance Evaluation")
 
@@ -169,56 +183,91 @@ with st.form("feedback_form"):
 
     summary_next_steps = st.text_area("Brief summary of performance and next steps")
 
-    submitted = st.form_submit_button("Submit Feedback")
+    submit_feedback = st.form_submit_button("Submit Feedback")
 
 
-if submitted:
+if submit_feedback:
     try:
-        if not student_first_name or not student_last_name or not sme_name:
-            st.error("Please fill student name and SME name.")
+        if not student_first_name.strip():
+            st.error("Please enter student first name.")
             st.stop()
 
-        student_name = f"{normalize_name(student_first_name)} {normalize_name(student_last_name)}"
+        if not student_last_name.strip():
+            st.error("Please enter student last name.")
+            st.stop()
 
-        data = {
-            "student_first_name": normalize_name(student_first_name),
-            "student_last_name": normalize_name(student_last_name),
-            "sme_name": normalize_name(sme_name),
+        if not sme_name.strip():
+            st.error("Please enter SME name.")
+            st.stop()
+
+        if selected_mock_type == "Other" and not other_mock_subject.strip():
+            st.error("Please mention the mock subject.")
+            st.stop()
+
+        if not strongest_areas.strip():
+            st.error("Please enter strongest areas.")
+            st.stop()
+
+        if not technical_improvements.strip():
+            st.error("Please enter technical improvement areas.")
+            st.stop()
+
+        if not summary_next_steps.strip():
+            st.error("Please enter performance summary and next steps.")
+            st.stop()
+
+        student_name = format_student_name(student_first_name, student_last_name)
+
+        mock_type = (
+            format_person_name(other_mock_subject)
+            if selected_mock_type == "Other"
+            else selected_mock_type
+        )
+
+        feedback_details = {
+            "student_first_name": format_person_name(student_first_name),
+            "student_last_name": format_person_name(student_last_name),
+            "sme_name": format_person_name(sme_name),
             "interview_date": str(interview_date),
             "target_role": target_role,
-            "strongest_areas": strongest_areas,
-            "technical_improvements": technical_improvements,
+            "mock_type": mock_type,
+            "strongest_areas": strongest_areas.strip(),
+            "technical_improvements": technical_improvements.strip(),
             "technical_rating": technical_rating,
             "communication_rating": communication_rating,
             "problem_solving_rating": problem_solving_rating,
             "readiness_level": readiness_level,
             "recommend_jobs": recommend_jobs,
-            "summary_next_steps": summary_next_steps
+            "summary_next_steps": summary_next_steps.strip()
         }
 
-        with st.spinner("Creating feedback document..."):
-            drive_service = get_drive_service()
+        with st.spinner("Creating feedback document and uploading to Google Drive..."):
+            google_drive_service = connect_to_google_drive()
             parent_folder_id = st.secrets["PARENT_FOLDER_ID"]
 
             student_folder_id = find_student_folder(
-                drive_service,
+                google_drive_service,
                 student_name,
                 parent_folder_id
             )
 
-            file_path, file_name = create_feedback_docx(data, student_name)
+            word_file, word_file_name = create_feedback_document(
+                feedback_details,
+                student_name
+            )
 
-            uploaded_file = upload_file_to_drive(
-                drive_service,
-                file_path,
-                file_name,
+            uploaded_document = upload_document_to_drive(
+                google_drive_service,
+                word_file,
+                word_file_name,
                 student_folder_id
             )
 
         st.success("Feedback document uploaded successfully.")
         st.write("Student:", student_name)
-        st.write("File:", uploaded_file.get("name"))
-        st.link_button("Open Uploaded File", uploaded_file.get("webViewLink"))
+        st.write("Mock:", mock_type)
+        st.write("File:", uploaded_document.get("name"))
+        st.link_button("Open Uploaded File", uploaded_document.get("webViewLink"))
 
-    except Exception as e:
-        st.error(f"Error: {e}")
+    except Exception as error:
+        st.error(f"Error: {error}")
