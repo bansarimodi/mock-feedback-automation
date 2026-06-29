@@ -13,12 +13,6 @@ from googleapiclient.http import MediaIoBaseUpload
 GOOGLE_DRIVE_SCOPE = ["https://www.googleapis.com/auth/drive"]
 
 
-def format_student_name(first_name, last_name):
-    clean_first_name = " ".join(first_name.strip().split()).title()
-    clean_last_name = " ".join(last_name.strip().split()).title()
-    return f"{clean_first_name} {clean_last_name}"
-
-
 def format_person_name(person_name):
     return " ".join(person_name.strip().split()).title()
 
@@ -40,32 +34,32 @@ def connect_to_google_drive():
     return build("drive", "v3", credentials=google_credentials)
 
 
-def find_student_folder(google_drive_service, student_name, parent_folder_id):
-    folder_search_query = (
+def get_student_folders(google_drive_service, parent_folder_id):
+    folder_query = (
         "mimeType = 'application/vnd.google-apps.folder' "
         "and trashed = false "
         f"and '{parent_folder_id}' in parents"
     )
 
-    search_result = google_drive_service.files().list(
-        q=folder_search_query,
+    folder_result = google_drive_service.files().list(
+        q=folder_query,
         fields="files(id, name)",
         supportsAllDrives=True,
         includeItemsFromAllDrives=True
     ).execute()
 
-    student_name_to_find = student_name.lower()
+    student_folders = {}
 
-    for student_folder in search_result.get("files", []):
-        folder_name_in_drive = " ".join(student_folder["name"].strip().split()).lower()
+    for folder in folder_result.get("files", []):
+        folder_name = " ".join(folder["name"].strip().split())
+        student_folders[folder_name] = folder["id"]
 
-        if folder_name_in_drive == student_name_to_find:
-            return student_folder["id"]
-
-    raise Exception(f"Student folder not found: {student_name}")
+    return dict(sorted(student_folders.items()))
 
 
-def create_feedback_document(feedback_details, student_name):
+def create_feedback_document(feedback_details):
+    student_name = feedback_details["student_name"]
+
     word_file_name = (
         f"{format_file_name(student_name)}_"
         f"{format_file_name(feedback_details['mock_type'])}_"
@@ -101,9 +95,7 @@ def create_feedback_document(feedback_details, student_name):
     word_document.add_paragraph(feedback_details["summary_next_steps"])
 
     word_document.add_paragraph("")
-    word_document.add_paragraph(
-        f"Created At: {datetime.now(timezone.utc).isoformat()}"
-    )
+    word_document.add_paragraph(f"Created At: {datetime.now(timezone.utc).isoformat()}")
 
     word_file = BytesIO()
     word_document.save(word_file)
@@ -138,11 +130,20 @@ st.set_page_config(page_title="DEA Mock Interview Feedback", layout="centered")
 
 st.title("DEA Mock Interview Feedback Form")
 
+google_drive_service = connect_to_google_drive()
+parent_folder_id = st.secrets["PARENT_FOLDER_ID"]
+student_folders = get_student_folders(google_drive_service, parent_folder_id)
+
 with st.form("feedback_form"):
     st.subheader("Interview Details")
 
-    student_first_name = st.text_input("Student First Name")
-    student_last_name = st.text_input("Student Last Name")
+    selected_student_name = st.selectbox(
+        "Student Name",
+        options=list(student_folders.keys()),
+        index=None,
+        placeholder="Start typing student name..."
+    )
+
     sme_name = st.text_input("SME Name")
     interview_date = st.date_input("Interview Date")
 
@@ -188,12 +189,8 @@ with st.form("feedback_form"):
 
 if submit_feedback:
     try:
-        if not student_first_name.strip():
-            st.error("Please enter student first name.")
-            st.stop()
-
-        if not student_last_name.strip():
-            st.error("Please enter student last name.")
+        if not selected_student_name:
+            st.error("Please select student name.")
             st.stop()
 
         if not sme_name.strip():
@@ -216,8 +213,6 @@ if submit_feedback:
             st.error("Please enter performance summary and next steps.")
             st.stop()
 
-        student_name = format_student_name(student_first_name, student_last_name)
-
         mock_type = (
             format_person_name(other_mock_subject)
             if selected_mock_type == "Other"
@@ -225,8 +220,7 @@ if submit_feedback:
         )
 
         feedback_details = {
-            "student_first_name": format_person_name(student_first_name),
-            "student_last_name": format_person_name(student_last_name),
+            "student_name": selected_student_name,
             "sme_name": format_person_name(sme_name),
             "interview_date": str(interview_date),
             "target_role": target_role,
@@ -241,20 +235,10 @@ if submit_feedback:
             "summary_next_steps": summary_next_steps.strip()
         }
 
+        student_folder_id = student_folders[selected_student_name]
+
         with st.spinner("Creating feedback document and uploading to Google Drive..."):
-            google_drive_service = connect_to_google_drive()
-            parent_folder_id = st.secrets["PARENT_FOLDER_ID"]
-
-            student_folder_id = find_student_folder(
-                google_drive_service,
-                student_name,
-                parent_folder_id
-            )
-
-            word_file, word_file_name = create_feedback_document(
-                feedback_details,
-                student_name
-            )
+            word_file, word_file_name = create_feedback_document(feedback_details)
 
             uploaded_document = upload_document_to_drive(
                 google_drive_service,
@@ -264,9 +248,6 @@ if submit_feedback:
             )
 
         st.success("Feedback document uploaded successfully.")
-        st.write("Student:", student_name)
-        st.write("Mock:", mock_type)
-        st.write("File:", uploaded_document.get("name"))
         st.link_button("Open Uploaded File", uploaded_document.get("webViewLink"))
 
     except Exception as error:
